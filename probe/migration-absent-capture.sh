@@ -215,6 +215,14 @@ defaults write "$BUNDLE_ID" gatewayHosting -string "service" 2>/dev/null || true
 
 # ---------------------------------------------------------------- launch candidate
 say "launch the candidate app (broken lsof, absent service)"
+echo "--- defaults dump (key settings) ---"
+defaults read "$BUNDLE_ID" openclaw.onboardingSeen 2>/dev/null || echo "onboardingSeen: <missing>"
+defaults read "$BUNDLE_ID" openclaw.pauseEnabled 2>/dev/null || echo "pauseEnabled: <missing>"
+defaults read "$BUNDLE_ID" openclaw.connectionMode 2>/dev/null || echo "connectionMode: <missing>"
+defaults read "$BUNDLE_ID" gatewayHosting 2>/dev/null || echo "gatewayHosting: <missing>"
+defaults read "$BUNDLE_ID" gatewayNodeResumeCommand 2>/dev/null | head -c 80; echo
+echo "--- disable-launchagent marker ---"
+echo "DISABLE_MARKER=$( [ -e "$STATE/disable-launchagent" ] && echo present || echo absent )"
 LOG="$OUT/app.log"
 : > "$LOG"
 PATH="$POISON:/usr/bin:/bin:/usr/sbin:/sbin" \
