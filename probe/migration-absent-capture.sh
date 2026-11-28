@@ -208,6 +208,10 @@ defaults write "$BUNDLE_ID" openclaw.onboardingVersion -int 99 2>/dev/null || tr
 defaults write "$BUNDLE_ID" openclaw.pauseEnabled -bool false 2>/dev/null || true
 # Ensure local connection mode so ConnectionModeCoordinator calls setActive(true).
 defaults write "$BUNDLE_ID" openclaw.connectionMode -string "local" 2>/dev/null || true
+# policyAllowsMigration requires gatewayHosting == .service when the plist is
+# absent (ManagedNodeGatewayMigration.swift:242). Without this, candidate
+# returns nil and captureAbsentService is never reached.
+defaults write "$BUNDLE_ID" gatewayHosting -string "service" 2>/dev/null || true
 
 # ---------------------------------------------------------------- launch candidate
 say "launch the candidate app (broken lsof, absent service)"
