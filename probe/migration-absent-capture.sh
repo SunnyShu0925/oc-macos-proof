@@ -163,8 +163,8 @@ launchctl bootout "gui/$(id -u)/ai.openclaw.gateway" 2>/dev/null || true
 # legacy managed Node layout — so candidate's serviceCLIForResume reads it and
 # captureAbsentService is reached. isManagedNode checks prefix[0] is under
 # ~/.openclaw/tools/node-*/bin/node.
-python3 - "$NODE_BIN" "$ENTRY" "$OUT/resume.b64" <<'PY'
-import json, base64, sys
+python3 - "$NODE_BIN" "$ENTRY" "$OUT/resume.hex" <<'PY'
+import json, sys
 node_bin, entry = sys.argv[1], sys.argv[2]
 resume = json.dumps({
     "prefix": [node_bin, entry],
@@ -175,11 +175,13 @@ resume = json.dumps({
     "sourcePrefix": None,
 }, separators=(",", ":")).encode()
 with open(sys.argv[3], "w") as out:
-    out.write(base64.b64encode(resume).decode())
+    out.write(resume.hex())
 print("RESUME_PREFIX=" + node_bin + " " + entry)
 PY
-RESUME_B64=$(cat "$OUT/resume.b64")
-defaults write "$BUNDLE_ID" gatewayNodeResumeCommand -data "$RESUME_B64" 2>/dev/null || true
+RESUME_HEX=$(cat "$OUT/resume.hex")
+# defaults write -data expects hex digits, not base64.
+defaults write "$BUNDLE_ID" gatewayNodeResumeCommand -data "$RESUME_HEX" 2>&1 || true
+echo "RESUME_WRITE_RC=$?"
 
 rm -f "$PLIST"
 echo "PLIST_AFTER_REMOVE=$( [ -e "$PLIST" ] && echo yes || echo no )"
