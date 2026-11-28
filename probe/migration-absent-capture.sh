@@ -204,6 +204,10 @@ chmod +x "$POISON/lsof"
 # ---------------------------------------------------------------- onboarding seen
 defaults write "$BUNDLE_ID" openclaw.onboardingSeen -bool true 2>/dev/null || true
 defaults write "$BUNDLE_ID" openclaw.onboardingVersion -int 99 2>/dev/null || true
+# Ensure the Gateway is not paused; a paused app skips startIfNeeded entirely.
+defaults write "$BUNDLE_ID" openclaw.pauseEnabled -bool false 2>/dev/null || true
+# Ensure local connection mode so ConnectionModeCoordinator calls setActive(true).
+defaults write "$BUNDLE_ID" openclaw.connectionMode -string "local" 2>/dev/null || true
 
 # ---------------------------------------------------------------- launch candidate
 say "launch the candidate app (broken lsof, absent service)"
