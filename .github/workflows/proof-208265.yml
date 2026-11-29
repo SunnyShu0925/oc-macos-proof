@@ -22,6 +22,10 @@ name: proof-208265
         description: overlay PR test file onto base source (true/false)
         required: true
         default: 'false'
+      revert_canonical:
+        description: revert only the canonical-path guard to string compare (true/false)
+        required: true
+        default: 'false'
 jobs:
   proof:
     runs-on: macos-latest
@@ -60,6 +64,21 @@ jobs:
           -o apps/macos/Tests/OpenClawIPCTests/ClientCredentialStartupTests.swift
         echo "overlay identityRoot references:"
         grep -c "identityRoot" apps/macos/Tests/OpenClawIPCTests/ClientCredentialStartupTests.swift
+    - name: Revert canonical-path guard (assertion-level red proof)
+      if: inputs.revert_canonical == 'true'
+      working-directory: openclaw
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        p = "apps/macos/Sources/OpenClaw/ClientCredentialStartup.swift"
+        s = open(p).read()
+        old = """        guard try OpenClawClientCredentialStore.canonicalPath(identityRoot) !=
+            OpenClawClientCredentialStore.canonicalPath(executionRoot) else { return }"""
+        assert old in s, "canonical guard not found"
+        s = s.replace(old, "        guard identityRoot.path != executionRoot.path else { return }")
+        open(p, "w").write(s)
+        PY
+        grep -n "identityRoot.path != executionRoot.path" apps/macos/Sources/OpenClaw/ClientCredentialStartup.swift
     - name: Unit suite (real swift test)
       if: inputs.suite == 'unit'
       working-directory: openclaw
