@@ -1,0 +1,250 @@
+name: proof-208265
+'on':
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: unit or app
+        required: true
+        default: unit
+      repo:
+        description: source repository
+        required: true
+        default: SunnyShu0925/openclaw
+      ref:
+        description: branch or commit sha
+        required: true
+        default: fix/macos-legacy-identity-root-207468
+      expect:
+        description: green or red
+        required: true
+        default: green
+      overlay_tests:
+        description: overlay PR test file onto base source (true/false)
+        required: true
+        default: 'false'
+jobs:
+  proof:
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ inputs.repo }}
+        ref: ${{ inputs.ref }}
+        path: openclaw
+    - name: Toolchain
+      run: |
+        sw_vers
+        swift --version
+        xcodebuild -version
+    - name: Setup Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: 24.22.1
+    - name: Install deps
+      working-directory: openclaw
+      timeout-minutes: 25
+      run: |
+        corepack enable
+        pnpm install --frozen-lockfile
+    - name: Mermaid assets
+      working-directory: openclaw
+      run: node scripts/prepare-apple-mermaid.mjs
+    - name: Overlay PR tests onto base source
+      if: inputs.overlay_tests == 'true'
+      working-directory: openclaw
+      run: |
+        set -euo pipefail
+        curl -fsSL "https://raw.githubusercontent.com/SunnyShu0925/openclaw/fix/macos-legacy-identity-root-207468/apps/macos/Tests/OpenClawIPCTests/ClientCredentialStartupTests.swift" \
+          -o apps/macos/Tests/OpenClawIPCTests/ClientCredentialStartupTests.swift
+        echo "overlay identityRoot references:"
+        grep -c "identityRoot" apps/macos/Tests/OpenClawIPCTests/ClientCredentialStartupTests.swift
+    - name: Unit suite (real swift test)
+      if: inputs.suite == 'unit'
+      working-directory: openclaw
+      timeout-minutes: 60
+      run: |
+        set +e
+        swift test --package-path apps/macos --filter ClientCredentialStartupTests 2>&1 | tee /tmp/unit.log
+        rc=${PIPESTATUS[0]}
+        set -e
+        echo "UNIT_RC=$rc EXPECT=${{ inputs.expect }}"
+        tail -60 /tmp/unit.log
+        if [ "${{ inputs.expect }}" = "green" ]; then
+          [ "$rc" -eq 0 ] || { echo "VERDICT=FAIL expected green"; exit 1; }
+        else
+          [ "$rc" -ne 0 ] || { echo "VERDICT=FAIL expected red but tests passed"; exit 1; }
+          echo "--- compile/test errors proving red ---"
+          grep -n "error:" /tmp/unit.log | head -12 || true
+        fi
+        echo "VERDICT=PASS"
+    - name: Plugin assets
+      if: inputs.suite == 'app'
+      working-directory: openclaw
+      timeout-minutes: 20
+      run: pnpm plugins:assets:build
+    - name: Package app (ad-hoc)
+      if: inputs.suite == 'app'
+      working-directory: openclaw
+      timeout-minutes: 70
+      env:
+        ALLOW_ADHOC_SIGNING: '1'
+        SIGN_IDENTITY: '-'
+        OPENCLAW_PACKAGE_APP_ROOT: ${{ github.workspace }}/openclaw/dist/OpenClaw.app
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.openclaw"
+        touch "$HOME/.openclaw/disable-launchagent"
+        ./scripts/package-mac-app.sh 2>&1 | tail -60
+        ls -la dist/OpenClaw.app/Contents/MacOS/OpenClaw
+        codesign -dv dist/OpenClaw.app 2>&1 | head -5 || true
+    - name: Seed real schema-15/WAL identity root via real gateway
+      if: inputs.suite == 'app'
+      working-directory: openclaw
+      timeout-minutes: 15
+      run: |
+        set -euo pipefail
+        IDROOT="$HOME/Library/Application Support/OpenClaw"
+        mkdir -p "$IDROOT"
+        cat > "$IDROOT/openclaw.json" <<'JSON'
+        {
+          "gateway": { "mode": "local", "port": 18789, "auth": { "mode": "none" } }
+        }
+        JSON
+        # Real CLI gateway run creates the shared schema-15/WAL state DB plus a
+        # persisted device identity at the legacy identity location. Do NOT run
+        # doctor --client-credentials here: that would pre-repair the root and
+        # destroy the red-on-base scenario.
+        OPENCLAW_STATE_DIR="$IDROOT" nohup pnpm openclaw gateway run > /tmp/seed-gateway.log 2>&1 &
+        for i in $(seq 1 60); do
+          if nc -z 127.0.0.1 18789 2>/dev/null; then echo "seed gateway up after $((i*3))s"; break; fi
+          sleep 3
+        done
+        nc -z 127.0.0.1 18789 || { tail -40 /tmp/seed-gateway.log; exit 1; }
+        OPENCLAW_STATE_DIR="$IDROOT" pnpm openclaw devices list --json > /tmp/seed-devices.json 2>&1 || true
+        tail -c 800 /tmp/seed-devices.json || true
+        pkill -f "openclaw gateway run" || true
+        pkill -f "openclaw-gateway" || true
+        sleep 3
+        DB="$IDROOT/state/openclaw.sqlite"
+        ls -la "$IDROOT/state/"
+        echo "user_version=$(sqlite3 "$DB" 'PRAGMA user_version;')"
+        echo "journal_mode=$(sqlite3 "$DB" 'PRAGMA journal_mode;')"
+        sqlite3 "$DB" '.tables'
+        [ "$(sqlite3 "$DB" 'PRAGMA user_version;')" -gt 0 ] || { echo "SEED_FAIL: not a positive-schema shared DB"; exit 1; }
+        python3 - <<'PY'
+        import glob, json, os, sqlite3
+        idroot = os.path.expanduser("~/Library/Application Support/OpenClaw")
+        dump = {}
+        for db in glob.glob(idroot + "/**/*.sqlite", recursive=True):
+            con = sqlite3.connect(db)
+            tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            dump[db] = {t: [list(map(str, row)) for row in con.execute(f'SELECT * FROM "{t}"')] for t in tables}
+            con.close()
+        json.dump(dump, open("/tmp/before-dump.json", "w"), indent=1)
+        for db, tables in dump.items():
+            print(db, {t: len(rows) for t, rows in tables.items()})
+        PY
+    - name: Fresh execution root config
+      if: inputs.suite == 'app'
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.openclaw"
+        cat > "$HOME/.openclaw/openclaw.json" <<'JSON'
+        {
+          "gateway": { "mode": "local", "port": 18789, "auth": { "mode": "none" } }
+        }
+        JSON
+        ls -la "$HOME/.openclaw"
+    - name: Launch packaged app with separate roots
+      if: inputs.suite == 'app'
+      working-directory: openclaw
+      timeout-minutes: 15
+      run: |
+        set -x
+        defaults write ai.openclaw.mac.debug openclaw.onboardingSeen -bool true
+        defaults write ai.openclaw.mac.debug openclaw.onboardingVersion -int 8
+        pkill -f "OpenClaw.app/Contents/MacOS/OpenClaw" || true
+        sleep 1
+        # No OPENCLAW_STATE_DIR in the launch environment: identity root resolves
+        # to ~/Library/Application Support/OpenClaw, execution root to ~/.openclaw.
+        open "$PWD/dist/OpenClaw.app"
+        SOCKET="$HOME/.openclaw/mac-control.sock"
+        UP=no
+        for i in $(seq 1 100); do
+          if [ -S "$SOCKET" ]; then UP=yes; echo "CONTROL_SOCKET_UP after $((i*3))s"; break; fi
+          sleep 3
+        done
+        echo "SOCKET_UP=$UP" | tee /tmp/socket-result.txt
+        pgrep -fl "OpenClaw.app/Contents/MacOS/OpenClaw" || true
+        ls -la "$HOME/.openclaw" || true
+    - name: Verdict (startup + data preservation)
+      if: inputs.suite == 'app'
+      timeout-minutes: 10
+      run: |
+        set -euo pipefail
+        log show --last 20m --predicate 'subsystem == "ai.openclaw"' --style compact > /tmp/app-unified.log 2>&1 || true
+        grep -E "Credential startup failed|credentials need recovery|Preparing|prepare" /tmp/app-unified.log | head -30 || true
+        IDROOT="$HOME/Library/Application Support/OpenClaw"
+        python3 - <<'PY'
+        import glob, json, os, sqlite3
+        idroot = os.path.expanduser("~/Library/Application Support/OpenClaw")
+        dump = {}
+        for db in glob.glob(idroot + "/**/*.sqlite", recursive=True):
+            con = sqlite3.connect(db)
+            tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            dump[db] = {t: [list(map(str, row)) for row in con.execute(f'SELECT * FROM "{t}"')] for t in tables}
+            con.close()
+        json.dump(dump, open("/tmp/after-dump.json", "w"), indent=1)
+        for db, tables in dump.items():
+            print(db, {t: len(rows) for t, rows in tables.items()})
+        before = json.load(open("/tmp/before-dump.json"))
+        after_text = json.dumps(dump)
+        missing = []
+        checked = 0
+        for db, tables in before.items():
+            for t, rows in tables.items():
+                if "identity" not in t.lower():
+                    continue
+                for row in rows:
+                    checked += 1
+                    # every cell of every pre-existing identity row must survive
+                    for cell in row:
+                        if len(cell) >= 8 and cell not in after_text:
+                            missing.append((t, cell[:80]))
+        print(f"IDENTITY_ROWS_CHECKED={checked} MISSING={len(missing)}")
+        for m in missing[:10]:
+            print("MISSING:", m)
+        receipt = [t for tables in dump.values() for t in tables if "migration" in t.lower()]
+        print("MIGRATION_TABLES_AFTER=", receipt)
+        json.dump({"identity_rows_checked": checked, "missing": missing,
+                   "migration_tables": receipt}, open("/tmp/preservation.json", "w"), indent=1)
+        PY
+        SOCKET_UP=$(sed -n 's/SOCKET_UP=//p' /tmp/socket-result.txt)
+        FAILED=$(grep -c "Credential startup failed" /tmp/app-unified.log || true)
+        echo "SOCKET_UP=$SOCKET_UP CREDENTIAL_FAILURES=$FAILED EXPECT=${{ inputs.expect }}"
+        if [ "${{ inputs.expect }}" = "green" ]; then
+          [ "$SOCKET_UP" = "yes" ] || { echo "VERDICT=FAIL app did not reach control-server ready"; exit 1; }
+          [ "$FAILED" -eq 0 ] || { echo "VERDICT=FAIL credential startup failed on fixed head"; exit 1; }
+          python3 -c 'import json,sys; r=json.load(open("/tmp/preservation.json")); sys.exit(0 if r["identity_rows_checked"]>0 and not r["missing"] else 1)' \
+            || { echo "VERDICT=FAIL identity data not preserved"; exit 1; }
+        else
+          [ "$SOCKET_UP" = "no" ] || { echo "VERDICT=FAIL base unexpectedly started"; exit 1; }
+          [ "$FAILED" -ge 1 ] || { echo "VERDICT=FAIL expected credential startup failure on base"; exit 1; }
+        fi
+        echo "VERDICT=PASS"
+    - name: Collect
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: proof-208265-${{ inputs.suite }}-${{ inputs.expect }}-${{ github.run_number }}
+        path: |
+          /tmp/unit.log
+          /tmp/seed-gateway.log
+          /tmp/seed-devices.json
+          /tmp/before-dump.json
+          /tmp/after-dump.json
+          /tmp/preservation.json
+          /tmp/socket-result.txt
+          /tmp/app-unified.log
