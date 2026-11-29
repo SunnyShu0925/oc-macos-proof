@@ -79,6 +79,17 @@ jobs:
         open(p, "w").write(s)
         PY
         grep -n "identityRoot.path != executionRoot.path" apps/macos/Sources/OpenClaw/ClientCredentialStartup.swift
+    - name: Patch upstream ChatTypingIndicatorBubble private init
+      working-directory: openclaw
+      run: |
+        set -euo pipefail
+        f="apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatTypingIndicatorBubble.swift"
+        if grep -q "private var column" "$f"; then
+          sed -i '' 's/private var column/var column/' "$f"
+          echo "patched private var column → var column"
+        else
+          echo "no patch needed"
+        fi
     - name: Unit suite (real swift test)
       if: inputs.suite == 'unit'
       working-directory: openclaw
